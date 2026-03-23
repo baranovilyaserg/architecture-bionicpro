@@ -55,11 +55,11 @@ services:
     ports:
       - "8000:8000"
     environment:
-      KEYCLOAK_URL: http://keycloak:8080
+      KEYCLOAK_URL: http://localhost:8080
       KEYCLOAK_REALM: reports-realm
       CLIENT_ID: bionicpro-auth
       CLIENT_SECRET: bionicpro_auth_secret_123456789
-      CALLBACK_URL: http://bionicpro-auth:8000/auth/callback
+      CALLBACK_URL: http://localhost:8000/auth/callback
       FRONTEND_URL: http://localhost:3000
       REDIS_URL: redis://redis:6379/0
       COOKIE_SECURE: "false"

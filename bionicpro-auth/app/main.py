@@ -86,9 +86,10 @@ def login(redirect: Optional[str] = Query(None)):
     code_verifier = secrets.token_urlsafe(64)
     code_challenge = make_code_challenge(code_verifier)
     pkce_store[state] = code_verifier
-    redirect_uri = CALLBACK_URL
+    # Use localhost for browser (not internal container name)
+    redirect_uri = "http://localhost:8000/auth/callback"
     auth_url = (
-        f"{KEYCLOAK_URL}/realms/{REALM}/protocol/openid-connect/auth"
+        f"http://localhost:8080/realms/{REALM}/protocol/openid-connect/auth"
         f"?client_id={CLIENT_ID}&response_type=code&scope=openid&redirect_uri={redirect_uri}"
         f"&code_challenge={code_challenge}&code_challenge_method=S256&state={state}"
     )

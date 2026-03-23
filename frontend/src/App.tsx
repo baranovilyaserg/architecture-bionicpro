@@ -11,15 +11,9 @@ const keycloakConfig: KeycloakConfig = {
 
 const keycloak = new Keycloak(keycloakConfig);
 
-const initOptions = {
-  pkceMethod: 'S256',
-  onLoad: 'check-sso',
-  // responseMode: 'query' // optional: force code in query instead of fragment
-};
-
 const App: React.FC = () => {
   return (
-    <ReactKeycloakProvider authClient={keycloak} initOptions={initOptions}>
+    <ReactKeycloakProvider authClient={keycloak}>
       <div className="App">
         <ReportPage />
       </div>
