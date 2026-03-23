@@ -8,6 +8,7 @@ from typing import Optional
 import httpx
 from fastapi import FastAPI, Request, Response, Query, Cookie, HTTPException
 from fastapi.responses import RedirectResponse, JSONResponse
+from fastapi.middleware.cors import CORSMiddleware
 
 try:
     import redis
@@ -16,7 +17,8 @@ except Exception:
 
 KEYCLOAK_URL = os.getenv("KEYCLOAK_URL", "http://keycloak:8080")
 REALM = os.getenv("KEYCLOAK_REALM", "reports-realm")
-CLIENT_ID = os.getenv("CLIENT_ID", "reports-frontend")
+CLIENT_ID = os.getenv("CLIENT_ID", "bionicpro-auth")
+CLIENT_SECRET = os.getenv("CLIENT_SECRET", "bionicpro_auth_secret_123456789")
 CALLBACK_URL = os.getenv("CALLBACK_URL", "http://bionicpro-auth:8000/auth/callback")
 FRONTEND_URL = os.getenv("FRONTEND_URL", "http://localhost:3000")
 REDIS_URL = os.getenv("REDIS_URL")
@@ -25,6 +27,15 @@ SESSION_TTL = int(os.getenv("SESSION_TTL", "3600"))
 COOKIE_SECURE = os.getenv("COOKIE_SECURE", "false").lower() == "true"
 
 app = FastAPI(title="bionicpro-auth (skeleton)")
+
+# Add CORS middleware for frontend
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[FRONTEND_URL],
+    allow_credentials=True,
+    allow_methods=["GET", "POST"],
+    allow_headers=["*"],
+)
 
 # simple stores
 pkce_store = {}  # state -> code_verifier
@@ -96,6 +107,7 @@ async def callback(request: Request, code: str = Query(...), state: str = Query(
             "grant_type": "authorization_code",
             "code": code,
             "client_id": CLIENT_ID,
+            "client_secret": CLIENT_SECRET,
             "redirect_uri": CALLBACK_URL,
             "code_verifier": verifier,
         }
@@ -113,27 +125,56 @@ async def callback(request: Request, code: str = Query(...), state: str = Query(
     return response
 
 
+async def refresh_tokens(session_id: str) -> Optional[dict]:
+    """Refresh tokens and rotate session (session fixation protection)"""
+    sess = session_store.get(session_id)
+    if not sess:
+        return None
+    
+    refresh_token = sess.get("refresh_token")
+    if not refresh_token:
+        return None
+
+    token_url = f"{KEYCLOAK_URL}/realms/{REALM}/protocol/openid-connect/token"
+    async with httpx.AsyncClient() as client:
+        data = {
+            "grant_type": "refresh_token",
+            "client_id": CLIENT_ID,
+            "client_secret": CLIENT_SECRET,
+            "refresh_token": refresh_token
+        }
+        resp = await client.post(token_url, data=data)
+        if resp.status_code != 200:
+            session_store.delete(session_id)
+            return None
+        return resp.json()
+    return None
+
+
 @app.post("/auth/refresh")
 async def refresh(session_id: Optional[str] = Cookie(None)):
     if not session_id:
         raise HTTPException(status_code=401, detail="no session")
-    sess = session_store.get(session_id)
-    if not sess:
-        raise HTTPException(status_code=401, detail="session not found")
-    refresh_token = sess.get("refresh_token")
-    if not refresh_token:
-        raise HTTPException(status_code=400, detail="no refresh token")
-
-    token_url = f"{KEYCLOAK_URL}/realms/{REALM}/protocol/openid-connect/token"
-    async with httpx.AsyncClient() as client:
-        data = {"grant_type": "refresh_token", "client_id": CLIENT_ID, "refresh_token": refresh_token}
-        resp = await client.post(token_url, data=data)
-        if resp.status_code != 200:
-            session_store.delete(session_id)
-            raise HTTPException(status_code=502, detail="refresh failed")
-        tokens = resp.json()
-    session_store.set(session_id, {"access_token": tokens.get("access_token", ""), "refresh_token": tokens.get("refresh_token", ""), "id_token": tokens.get("id_token", "")}, ttl=SESSION_TTL)
-    return JSONResponse({"status": "ok"})
+    
+    tokens = await refresh_tokens(session_id)
+    if not tokens:
+        raise HTTPException(status_code=502, detail="refresh failed")
+    
+    # Rotate session (session fixation protection) - create new session
+    new_session_id = str(uuid.uuid4())
+    session_store.set(new_session_id, {
+        "access_token": tokens.get("access_token", ""),
+        "refresh_token": tokens.get("refresh_token", ""),
+        "id_token": tokens.get("id_token", "")
+    }, ttl=SESSION_TTL)
+    
+    # Delete old session
+    session_store.delete(session_id)
+    
+    # Return new session id with updated cookie
+    response = JSONResponse({"status": "ok", "session_id": new_session_id})
+    response.set_cookie(key=COOKIE_NAME, value=new_session_id, httponly=True, secure=COOKIE_SECURE, samesite="lax", max_age=SESSION_TTL)
+    return response
 
 
 @app.post("/auth/logout")
@@ -151,18 +192,65 @@ async def logout(session_id: Optional[str] = Cookie(None)):
 
 @app.get("/session/validate")
 async def session_validate(session_id: Optional[str] = Cookie(None)):
+    """Validate session, check token expiry, and rotate session if needed"""
     if not session_id:
         raise HTTPException(status_code=401, detail="no session cookie")
+    
     sess = session_store.get(session_id)
     if not sess:
         raise HTTPException(status_code=401, detail="invalid session")
+    
     access_token = sess.get("access_token")
-    # attempt to fetch userinfo
+    
+    # Check if access token is still valid by calling userinfo
     userinfo_url = f"{KEYCLOAK_URL}/realms/{REALM}/protocol/openid-connect/userinfo"
     async with httpx.AsyncClient() as client:
         headers = {"Authorization": f"Bearer {access_token}"}
         resp = await client.get(userinfo_url, headers=headers)
+        
         if resp.status_code == 200:
-            return resp.json()
-    # if userinfo failed, tell caller to refresh
-    return JSONResponse({"status": "needs_refresh"}, status_code=401)
+            # Token is valid
+            user_info = resp.json()
+            
+            # Session rotation (session fixation protection) - rotate on every successful validation
+            new_session_id = str(uuid.uuid4())
+            session_store.set(new_session_id, {
+                "access_token": access_token,
+                "refresh_token": sess.get("refresh_token", ""),
+                "id_token": sess.get("id_token", "")
+            }, ttl=SESSION_TTL)
+            
+            # Delete old session
+            session_store.delete(session_id)
+            
+            # Return user info with new session cookie
+            response_obj = JSONResponse(user_info)
+            response_obj.set_cookie(key=COOKIE_NAME, value=new_session_id, httponly=True, secure=COOKIE_SECURE, samesite="lax", max_age=SESSION_TTL)
+            return response_obj
+        
+        elif resp.status_code == 401:
+            # Token expired, try to refresh
+            tokens = await refresh_tokens(session_id)
+            if tokens:
+                # Successfully refreshed, create new session with new tokens
+                new_session_id = str(uuid.uuid4())
+                session_store.set(new_session_id, {
+                    "access_token": tokens.get("access_token", ""),
+                    "refresh_token": tokens.get("refresh_token", ""),
+                    "id_token": tokens.get("id_token", "")
+                }, ttl=SESSION_TTL)
+                session_store.delete(session_id)
+                
+                # Fetch userinfo with new token
+                headers = {"Authorization": f"Bearer {tokens.get('access_token')}"}
+                resp2 = await client.get(userinfo_url, headers=headers)
+                if resp2.status_code == 200:
+                    user_info = resp2.json()
+                    response_obj = JSONResponse(user_info)
+                    response_obj.set_cookie(key=COOKIE_NAME, value=new_session_id, httponly=True, secure=COOKIE_SECURE, samesite="lax", max_age=SESSION_TTL)
+                    return response_obj
+            
+            # Refresh failed
+            raise HTTPException(status_code=401, detail="session expired and refresh failed")
+    
+    raise HTTPException(status_code=401, detail="invalid session")
